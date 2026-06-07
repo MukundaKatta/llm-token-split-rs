@@ -24,7 +24,10 @@ pub struct SplitOptions {
 
 impl Default for SplitOptions {
     fn default() -> Self {
-        Self { chunk_size: 512, overlap: 64 }
+        Self {
+            chunk_size: 512,
+            overlap: 64,
+        }
     }
 }
 
@@ -52,16 +55,16 @@ impl TextSplitter {
         Self::new(SplitOptions::default())
     }
 
-    /// Split `text` into chunks. Returns empty vec if text is empty.
+    /// Split `text` into chunks.
+    ///
+    /// Returns an empty vec if `text` is empty or if `chunk_size` is `0`
+    /// (a `chunk_size` of `0` cannot describe any non-empty chunk, so there is
+    /// nothing meaningful to produce).
     pub fn split(&self, text: &str) -> Vec<Chunk> {
-        if text.is_empty() {
+        if text.is_empty() || self.opts.chunk_size == 0 {
             return vec![];
         }
-        let step = if self.opts.chunk_size > self.opts.overlap {
-            self.opts.chunk_size - self.opts.overlap
-        } else {
-            1 // degenerate: overlap >= chunk_size
-        };
+        let step = self.step();
         let chars: Vec<char> = text.chars().collect();
         let total = chars.len();
         let mut chunks = Vec::new();
@@ -70,7 +73,12 @@ impl TextSplitter {
         while start < total {
             let end = (start + self.opts.chunk_size).min(total);
             let chunk_text: String = chars[start..end].iter().collect();
-            chunks.push(Chunk { index, text: chunk_text, start_char: start, end_char: end });
+            chunks.push(Chunk {
+                index,
+                text: chunk_text,
+                start_char: start,
+                end_char: end,
+            });
             index += 1;
             if end == total {
                 break;
@@ -85,21 +93,45 @@ impl TextSplitter {
         self.split(text).into_iter().map(|c| c.text).collect()
     }
 
-    /// Number of chunks that would be produced.
+    /// Number of chunks that would be produced for a text of `text_len`
+    /// *characters*.
+    ///
+    /// Note that `text_len` must be the number of [`char`]s, not bytes. For
+    /// ASCII text these are identical, but for multi-byte UTF-8 text they
+    /// differ. Prefer [`TextSplitter::chunk_count_for`] when you have the text
+    /// itself, since it counts characters for you and cannot be misused.
     pub fn chunk_count(&self, text_len: usize) -> usize {
-        if text_len == 0 {
+        if text_len == 0 || self.opts.chunk_size == 0 {
             return 0;
         }
-        let step = if self.opts.chunk_size > self.opts.overlap {
-            self.opts.chunk_size - self.opts.overlap
-        } else {
-            1
-        };
+        let step = self.step();
         if text_len <= self.opts.chunk_size {
             return 1;
         }
         let remaining = text_len - self.opts.chunk_size;
         1 + remaining.div_ceil(step)
+    }
+
+    /// Number of chunks that would be produced for `text`.
+    ///
+    /// This is the unambiguous counterpart to [`TextSplitter::chunk_count`]: it
+    /// counts characters from `text` directly, so it is always consistent with
+    /// [`TextSplitter::split`] even for multi-byte UTF-8 input.
+    pub fn chunk_count_for(&self, text: &str) -> usize {
+        self.chunk_count(text.chars().count())
+    }
+
+    /// The distance the window advances between consecutive chunks.
+    ///
+    /// Equal to `chunk_size - overlap`, clamped to at least `1` so that a
+    /// degenerate configuration where `overlap >= chunk_size` still makes
+    /// forward progress instead of looping forever.
+    fn step(&self) -> usize {
+        if self.opts.chunk_size > self.opts.overlap {
+            self.opts.chunk_size - self.opts.overlap
+        } else {
+            1
+        }
     }
 }
 
@@ -108,7 +140,10 @@ mod tests {
     use super::*;
 
     fn splitter(size: usize, overlap: usize) -> TextSplitter {
-        TextSplitter::new(SplitOptions { chunk_size: size, overlap })
+        TextSplitter::new(SplitOptions {
+            chunk_size: size,
+            overlap,
+        })
     }
 
     #[test]
@@ -170,7 +205,10 @@ mod tests {
         let text = "hello world foo";
         let texts = splitter.split_texts(text);
         let chunks = splitter.split(text);
-        assert_eq!(texts, chunks.iter().map(|c| c.text.clone()).collect::<Vec<_>>());
+        assert_eq!(
+            texts,
+            chunks.iter().map(|c| c.text.clone()).collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -214,5 +252,40 @@ mod tests {
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].text, "abc");
         assert_eq!(chunks[1].text, "def");
+    }
+
+    #[test]
+    fn zero_chunk_size_returns_no_chunks() {
+        // A chunk_size of 0 is degenerate and must not loop forever or emit
+        // a flood of empty chunks.
+        let chunks = splitter(0, 0).split("abcdef");
+        assert!(chunks.is_empty());
+        assert_eq!(splitter(0, 5).chunk_count(6), 0);
+    }
+
+    #[test]
+    fn overlap_larger_than_chunk_size_still_terminates() {
+        // Degenerate config: overlap >= chunk_size. step is clamped to 1 so
+        // the splitter still makes forward progress and covers the text.
+        let chunks = splitter(3, 10).split("abcde");
+        assert!(!chunks.is_empty());
+        assert_eq!(chunks.last().unwrap().end_char, 5);
+    }
+
+    #[test]
+    fn chunk_count_for_counts_characters_not_bytes() {
+        let s = splitter(3, 1);
+        // Each character is 3 bytes in UTF-8; chunk_count_for must use chars.
+        let text = "日本語テスト"; // 6 chars, 18 bytes
+        assert_eq!(s.chunk_count_for(text), s.split(text).len());
+        // chunk_count fed the byte length would disagree.
+        assert_ne!(s.chunk_count(text.len()), s.chunk_count_for(text));
+    }
+
+    #[test]
+    fn chunk_count_for_matches_actual_ascii() {
+        let s = splitter(7, 3);
+        let text = "the quick brown fox jumps";
+        assert_eq!(s.chunk_count_for(text), s.split(text).len());
     }
 }
